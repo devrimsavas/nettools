@@ -391,6 +391,14 @@ EXPOSED = [
     ("/swagger/v1/swagger.json", WARN, "OpenAPI document (the full API map)",
      lambda b: '"openapi"' in _text(b) or '"swagger"' in _text(b)),
     ("/server-status", WARN, "Apache status page", lambda b: "Server Status" in _text(b)),
+    ("/backup.sql", FAIL, "SQL database dump", lambda b: re.search(r"(?i)(CREATE TABLE|INSERT INTO|mysqldump)", _text(b))),
+    ("/dump.sql", FAIL, "SQL database dump", lambda b: re.search(r"(?i)(CREATE TABLE|INSERT INTO|mysqldump)", _text(b))),
+    ("/backup.zip", FAIL, "site archive backup", lambda b: b[:4] == b"PK\x03\x04"),
+    ("/wp-config.php.bak", FAIL, "WordPress backup config", lambda b: "DB_PASSWORD" in _text(b)),
+    ("/.htpasswd", FAIL, "Apache password file", lambda b: re.search(r"(?m)^[^:\s]+:\$", _text(b))),
+    ("/phpinfo.php", WARN, "PHP configuration leak", lambda b: "PHP Version" in _text(b)),
+    ("/elmah.axd", WARN, "ASP.NET error log viewer", lambda b: "Error Log for" in _text(b)),
+
 ]
 
 

@@ -4,7 +4,7 @@ The network code at the top has no GUI code, so it can be tested on its own.
 The Tkinter app at the bottom is only a window on top of it.
 Only scan networks you own or have permission to scan.
 """
-
+import json
 import uuid
 import csv
 import ipaddress
