@@ -4,6 +4,8 @@ The network code at the top has no GUI code, so it can be tested on its own.
 The Tkinter app at the bottom is only a window on top of it.
 Only scan networks you own or have permission to scan.
 """
+import json
+import uuid
 import csv
 import ipaddress
 import platform
@@ -15,8 +17,30 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
+import struct
+try:
+    import pymssql
+except ImportError:
+    pymssql = None
+
+try:
+    import smbclient
+    from smbprotocol.connection import Connection
+    from smbprotocol.session import Session
+except ImportError:
+    smbclient = None
 
 import web_check as wc
+
+import os
+import ssl
+import tempfile
+import ftplib
+
+#import socks
+try: import socks 
+except ImportError: 
+    socks = None
 
 MAX_HOSTS = 4096            # A /20; stops a typo like /8 from scanning 16 million addresses
 MAX_PORTS = 10_000
@@ -24,9 +48,10 @@ MAX_JOBS = 200_000          # hosts x ports
 DEFAULT_TIMEOUT = 0.5
 
 PRESETS = {
-    "Well-known (20)": "21,22,23,25,53,80,110,135,139,143,443,445,993,995,1433,3306,3389,5432,5900,8080",
+    "Well-known (20)": "21,22,23,25,53,80,110,135,139,143,443,445,554,993,995,1433,3306,3389,5432,5900,5901,8000,8080,8443,8554,16992,16993,34567,37777",
     "Web": "80,443,8000,8008,8080,8443",
-    "Remote access": "22,23,3389,5900,5985",
+    "Remote access": "22,23,3389,5900,5901,5985,16992,16993",
+    "Cameras & Media": "554,8000,8554,34567,37777",
     "Databases": "1433,1521,3306,5432,6379,27017",
     "Files and printers": "21,139,445,515,631,9100",
     "Ports 1-1024": "1-1024",
@@ -36,12 +61,19 @@ PRESETS = {
 SERVICES = {
     21: "ftp", 22: "ssh", 23: "telnet", 25: "smtp", 53: "dns", 80: "http", 110: "pop3",
     135: "msrpc", 139: "netbios", 143: "imap", 443: "https", 445: "smb", 515: "printer",
-    631: "ipp", 993: "imaps", 995: "pop3s", 1433: "mssql", 1521: "oracle", 3306: "mysql",
-    3389: "rdp", 5432: "postgresql", 5900: "vnc", 5985: "winrm", 6379: "redis",
-    8000: "http-alt", 8008: "http-alt", 8080: "http-proxy", 8443: "https-alt", 9100: "jetdirect",
-    27017: "mongodb",
+    554: "rtsp", 631: "ipp", 993: "imaps", 995: "pop3s", 1433: "mssql", 1521: "oracle",
+    3306: "mysql", 3389: "rdp", 5432: "postgresql", 5900: "vnc", 5901: "vnc-1",
+    5985: "winrm", 6379: "redis", 8000: "http-alt", 8008: "http-alt", 8080: "http-proxy",
+    8443: "https-alt", 8554: "rtsp-alt", 9100: "jetdirect", 16992: "intel-amt",
+    16993: "intel-amt-ssl", 27017: "mongodb", 34567: "dvr-xmeye", 37777: "dahua-dvr",
 }
 
+@dataclass(frozen=True)
+class FtpEntry:
+    name: str
+    kind: str       # "dir" or "file"
+    size: str
+    raw: str
 
 @dataclass(frozen=True)
 class OpenPort:
@@ -56,8 +88,35 @@ class LiveHost:
     ms: float | None
     name: str
 
+#added 
+@dataclass(frozen=True)
+class OpenPort:
+    host: str
+    port: int
+    service: str
+    banner: str = ""
+
 
 # --- Parsing user input (no GUI code) ---
+def parse_ftp_list(lines):
+    """Parse standard UNIX/Windows FTP LIST lines into FtpEntry objects."""
+    entries = []
+    for line in lines:
+        parts = line.split(maxsplit=8)
+        if len(parts) >= 9:
+            perms, _, _, _, size, _, _, _, name = parts
+            if name in (".", ".."):
+                continue
+            kind = "dir" if perms.startswith("d") else "file"
+            entries.append(FtpEntry(name, kind, "-" if kind == "dir" else size, line))
+        elif len(parts) >= 4 and "<DIR>" in line:
+            name = line.split("<DIR>", 1)[1].strip()
+            entries.append(FtpEntry(name, "dir", "-", line))
+        else:
+            entries.append(FtpEntry(line.strip(), "file", "-", line))
+    return sorted(entries, key=lambda e: (0 if e.kind == "dir" else 1, e.name.lower()))
+
+
 
 def parse_targets(text):
     """Accepts '192.168.1.0/24', '192.168.1.10-50', '192.168.1.10-192.168.1.20',
@@ -133,16 +192,199 @@ def sort_key(host):
     except ValueError:
         return (1, 0, host)
 
+#telnet
+def negotiate_telnet(sock, data):
+    """Reply WONT/DONT to Telnet IAC option negotiations and strip control bytes."""
+    out = bytearray()
+    reply = bytearray()
+    i = 0
+    while i < len(data):
+        if data[i] == 255 and i + 2 < len(data):  # IAC (0xFF)
+            cmd, opt = data[i + 1], data[i + 2]
+            if cmd in (251, 252):      # WILL / WONT -> reply DONT (254)
+                reply.extend((255, 254, opt))
+            elif cmd in (253, 254):    # DO / DONT -> reply WONT (252)
+                reply.extend((255, 252, opt))
+            i += 3
+        else:
+            out.append(data[i])
+            i += 1
+    if reply:
+        try:
+            sock.sendall(reply)
+        except OSError:
+            pass
+    return bytes(out)
 
 # --- Network (no GUI code) ---
+
+def grab_banner(sock, host, port):
+    """Read the initial greeting sent by the service, or send a minimal HTTP/TLS probe."""
+    if port in (443, 465, 636, 853, 990, 992, 993, 995, 8443):
+        return grab_tls_info(host, port)
+    if port in (139, 445):
+        return grab_smb_info(host, port)
+    sock.settimeout(1.0)
+    try:
+        if port in (80, 8000, 8008, 8080):
+            sock.sendall(f"HEAD / HTTP/1.0\r\nHost: {host}\r\n\r\n".encode())
+        data = sock.recv(512)
+
+        if not data:
+            return ""
+        #text = data.decode("utf-8", errors="replace")
+        text=decode_banner(data)
+
+        if port == 23:
+            text_bytes = negotiate_telnet(sock, data)
+            # Read login prompt sent after IAC negotiation
+            try:
+                more = sock.recv(512)
+                if more:
+                    text_bytes += negotiate_telnet(sock, more)
+            except OSError:
+                pass
+            text = text_bytes.decode("utf-8", errors="replace")
+            cleaned = re.sub(r"[^\x20-\x7E\r\n]", "", text).strip()
+            return " | ".join(line.strip() for line in cleaned.splitlines() if line.strip())[:80]
+        if port in (80, 8000, 8008, 8080):
+            for line in text.splitlines():
+                if line.lower().startswith("server:"):
+                    return line.split(":", 1)[1].strip()[:80]
+            return text.splitlines()[0].strip()[:80]
+        cleaned = re.sub(r"[^\x20-\x7E\r\n]", "", text).strip()
+        return cleaned.splitlines()[0][:80] if cleaned else ""
+    except OSError:
+        return ""
+
+def grab_tls_info(host, port):
+    """Extract TLS version, Common Name (CN) and SANs, supporting legacy TLS devices."""
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.check_hostname = False
+    context.verify_mode = ssl.CERT_NONE
+    # Allow legacy TLS versions (TLS 1.0 / 1.1) and weak ciphers on old embedded devices
+    try:
+        context.minimum_version = ssl.TLSVersion.MINIMUM_SUPPORTED
+    except ValueError:
+        pass
+    try:
+        context.set_ciphers("ALL:@SECLEVEL=0")
+    except ssl.SSLError:
+        pass
+
+    try:
+        with socket.create_connection((host, port), timeout=2.5) as sock:
+            with context.wrap_socket(sock, server_hostname=host) as tls:
+                proto = tls.version() or "TLS"
+                der_cert = tls.getpeercert(binary_form=True)
+                if not der_cert:
+                    return f"{proto} (no cert)"
+                pem_cert = ssl.DER_cert_to_PEM_cert(der_cert)
+                with tempfile.NamedTemporaryFile("w", suffix=".pem", delete=False) as tmp:
+                    tmp.write(pem_cert)
+                    tmp_path = tmp.name
+                try:
+                    cert = ssl._ssl._test_decode_cert(tmp_path)
+                finally:
+                    os.remove(tmp_path)
+
+                names = []
+                for field in cert.get("subject", ()):
+                    for key, value in field:
+                        if key == "commonName" and value not in names:
+                            names.append(value)
+                for kind, value in cert.get("subjectAltName", ()):
+                    if kind == "DNS" and value not in names:
+                        names.append(value)
+
+                # Fallback to Subject Organization or Issuer if CN/SAN are empty (common on embedded devices)
+                # Fallback: collect any available Subject or Issuer field if CN/SAN are empty
+                if not names:
+                    all_fields = [
+                        f"{k}={v}"
+                        for rdn in cert.get("subject", ()) + cert.get("issuer", ())
+                        for k, v in rdn
+                    ]
+                    if all_fields:
+                        names.append(", ".join(dict.fromkeys(all_fields)))
+
+                cert_str = ", ".join(names[:4]) if names else "empty/self-signed cert"
+                return f"{proto} | {cert_str}"
+    except OSError:
+        return ""
+
+def grab_netbios_info(host):
+    """Query UDP 137 NBSTAT to extract NetBIOS machine name and workgroup."""
+    query = (
+        b"\xa2\x48\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00"
+        b"\x20CKAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\x00"
+        b"\x00\x21\x00\x01"
+    )
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
+            udp.settimeout(2.0)
+            udp.sendto(query, (host, 137))
+            data, _ = udp.recvfrom(1024)
+        if len(data) < 57:
+            return ""
+        num_names = data[56]
+        names = []
+        offset = 57
+        for _ in range(num_names):
+            if offset + 18 > len(data):
+                break
+            raw_name = data[offset:offset + 15].decode("ascii", errors="replace").strip()
+            name_type = data[offset + 15]
+            flags = struct.unpack(">H", data[offset + 16:offset + 18])[0]
+            is_group = bool(flags & 0x8000)
+            if raw_name and name_type in (0x00, 0x20):
+                tag = "Group" if is_group else ("FileSvc" if name_type == 0x20 else "Host")
+                entry = f"{raw_name}<{tag}>"
+                if entry not in names:
+                    names.append(entry)
+            offset += 18
+        return ", ".join(names[:3])
+    except OSError:
+        return ""
+
+
+def grab_smb_info(host, port):
+    """Probe TCP 139/445 with an SMB Negotiate packet to detect SMBv1/SMBv2 support."""
+    nb_info = grab_netbios_info(host)
+    # Minimal SMBv1 + SMBv2 multi-protocol negotiate request
+    smb_body = (
+        b"\xffSMB\x72\x00\x00\x00\x00\x18\x53\xc8\x00\x00\x00\x00\x00\x00\x00\x00"
+        b"\x00\x00\x00\x00\x00\x00\xff\xfe\x00\x00\x00\x00\x00\x22\x00"
+        b"\x02NT LM 0.12\x00\x02SMB 2.002\x00\x02SMB 2.???\x00"
+    )
+    packet = struct.pack(">I", len(smb_body)) + smb_body
+    proto = ""
+    try:
+        with socket.create_connection((host, port), timeout=2.5) as s:
+            s.settimeout(2.5)
+            s.sendall(packet)
+            resp = s.recv(256)
+        if len(resp) >= 8:
+            magic = resp[4:8]
+            if magic == b"\xffSMB":
+                proto = "SMBv1 Enabled (HIGH RISK!)"
+            elif magic == b"\xfeSMB":
+                proto = "SMBv2/v3 Exposed"
+    except OSError:
+        pass
+
+    parts = [p for p in (proto, nb_info) if p]
+    return " | ".join(parts) if parts else "NetBIOS/SMB exposed (no banner)"
 
 def check_port(host, port, timeout=DEFAULT_TIMEOUT):
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
         sock.settimeout(timeout)
         try:
-            return sock.connect_ex((host, port)) == 0
-        except OSError:                 # Unknown host name, network down, ...
-            return False
+            if sock.connect_ex((host, port)) != 0:
+                return None
+            return grab_banner(sock, host, port)
+        except OSError:
+            return None
 
 
 def scan(hosts, ports, timeout=DEFAULT_TIMEOUT, workers=200, on_open=None, on_progress=None, stop=None):
@@ -156,9 +398,10 @@ def scan(hosts, ports, timeout=DEFAULT_TIMEOUT, workers=200, on_open=None, on_pr
         futures = {pool.submit(check_port, h, p, timeout): (h, p) for h, p in jobs}
         for future in as_completed(futures):
             done += 1
-            if future.result():
+            banner = future.result()
+            if banner is not None:
                 host, port = futures[future]
-                item = OpenPort(host, port, service_name(port))
+                item = OpenPort(host, port, service_name(port), banner)
                 found.append(item)
                 if on_open:
                     on_open(item)
@@ -292,6 +535,12 @@ def save_csv(path, rows, headers):
         writer.writerow(headers)
         writer.writerows(rows)
 
+def decode_banner(raw_bytes: bytes) -> str:
+    # Filter printable ASCII characters (32-126) and newlines to prevent Null-byte truncation
+    return "".join(
+        chr(b) if (32 <= b <= 126 or b in (10, 13)) else "."
+        for b in raw_bytes
+    )
 
 # --- GUI ---
 
@@ -335,7 +584,45 @@ def run_gui():
     me = local_ip()
     ttk.Label(header, text=f"This computer: {me}   Local network: {local_network(me)}",
               style="Dim.TLabel").pack(side="right")
+    orig_socket = socket.socket
+    proxy_enabled = tk.BooleanVar(value=False)
+    proxy_host = tk.StringVar(value="127.0.0.1")
+    proxy_port = tk.StringVar(value="9150")
 
+    def apply_proxy(*_args):
+        if proxy_enabled.get():
+            if socks is None:
+                proxy_enabled.set(False)
+                messagebox.showerror("Missing Library", "Run: pip install PySocks")
+                return
+            host = proxy_host.get().strip()
+            try:
+                port = int(proxy_port.get().strip())
+            except ValueError:
+                proxy_enabled.set(False)
+                messagebox.showerror("Invalid Port", "Proxy port must be a number.")
+                return
+            socks.set_default_proxy(socks.SOCKS5, host, port, rdns=True)
+            socket.socket = socks.socksocket
+        else:
+            socks.set_default_proxy()
+            socket.socket = orig_socket
+
+
+
+
+
+
+
+    proxy_bar = ttk.Frame(root, padding=(10, 2, 10, 6))
+    proxy_bar.pack(fill="x")
+    ttk.Checkbutton(proxy_bar, text="SOCKS5 Proxy", variable=proxy_enabled, command=apply_proxy).pack(side="left")
+    ttk.Label(proxy_bar, text="Host:").pack(side="left", padx=(10, 4))
+    ttk.Entry(proxy_bar, textvariable=proxy_host, width=16).pack(side="left")
+    ttk.Label(proxy_bar, text="Port:").pack(side="left", padx=(8, 4))
+    ttk.Entry(proxy_bar, textvariable=proxy_port, width=6).pack(side="left")
+    ttk.Button(proxy_bar, text="Apply", command=apply_proxy).pack(side="left", padx=(8, 0))
+    
     tabs = ttk.Notebook(root)
     tabs.pack(fill="both", expand=True, padx=10, pady=10)
     events = queue.Queue()
@@ -354,11 +641,46 @@ def run_gui():
         bar.pack(side="right", fill="y")
         return frame, tree
 
+    HISTORY_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "toolkit_history.json")
+    host_combos = []
+
+    def load_history():
+        try:
+            with open(HISTORY_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                return data if isinstance(data, list) else []
+        except OSError:
+            return []
+
+    recent_hosts = load_history()
+
+    def save_host(val):
+        val = val.strip()
+        if not val:
+            return
+        if val in recent_hosts:
+            recent_hosts.remove(val)
+        recent_hosts.insert(0, val)
+        del recent_hosts[10:]
+        for cb in host_combos:
+            cb["values"] = recent_hosts
+        try:
+            with open(HISTORY_FILE, "w", encoding="utf-8") as f:
+                json.dump(recent_hosts, f, indent=2)
+        except OSError:
+            pass
+
     def field(parent, row, label, value, width=40):
         ttk.Label(parent, text=label).grid(row=row, column=0, sticky="w", pady=4, padx=(0, 10))
         var = tk.StringVar(value=value)
-        ttk.Entry(parent, textvariable=var, width=width).grid(row=row, column=1, sticky="w", pady=4)
+        if label in ("Targets", "Network", "Host or IP", "Site", "Host"):
+            widget = ttk.Combobox(parent, textvariable=var, values=recent_hosts, width=width)
+            host_combos.append(widget)
+        else:
+            widget = ttk.Entry(parent, textvariable=var, width=width)
+        widget.grid(row=row, column=1, sticky="w", pady=4)
         return var
+    
 
     def run_job(target, start_buttons, stop_button):
         """Run network work in a thread. The thread only posts events; the GUI reads them."""
@@ -404,13 +726,26 @@ def run_gui():
     ttk.Label(buttons, textvariable=scan_status, style="Dim.TLabel").pack(side="left", padx=10)
     scan_bar = ttk.Progressbar(tab, style="green.Horizontal.TProgressbar", maximum=1)
     scan_bar.pack(fill="x", pady=(0, 8))
-    frame, scan_table = table(tab, ["Host", "Port", "Service"], [300, 120, 300])
+    # Tab 1 table definition
+    frame, scan_table = table(tab, ["Host", "Port", "Service", "Banner"], [220, 90, 140, 420])
     frame.pack(fill="both", expand=True)
     scan_results = []
+
+    def copy_scan_ip(_=None):
+        sel = scan_table.selection()
+        if sel:
+            ip = str(scan_table.item(sel[0], "values")[0])
+            root.clipboard_clear()
+            root.clipboard_append(ip)
+            scan_status.set(f"Copied to clipboard: {ip}")
+
+    scan_table.bind("<<TreeviewSelect>>", copy_scan_ip)
 
     def start_scan():
         try:
             hosts = parse_targets(targets_var.get())
+            save_host(targets_var.get())
+
             ports = parse_ports(ports_var.get())
             timeout = float(timeout_var.get().replace(",", "."))
             if not 0.05 <= timeout <= 10:
@@ -458,9 +793,20 @@ def run_gui():
     frame.pack(fill="both", expand=True)
     sweep_results = []
 
+    def copy_live_ip(_=None):
+        sel = sweep_table.selection()
+        if sel:
+            ip = str(sweep_table.item(sel[0], "values")[0])
+            root.clipboard_clear()
+            root.clipboard_append(ip)
+            sweep_status.set(f"Copied to clipboard: {ip}")
+
+    sweep_table.bind("<<TreeviewSelect>>", copy_live_ip)
+
     def start_sweep():
         try:
             hosts = parse_targets(sweep_var.get())
+            save_host(sweep_var.get())
         except ValueError as error:
             messagebox.showwarning("Check the input", str(error))
             return
@@ -500,6 +846,7 @@ def run_gui():
 
     def do_ping():
         host = lookup_var.get().strip()
+        save_host(lookup_var.get())
 
         def task():
             alive, ms = ping(host)
@@ -511,6 +858,7 @@ def run_gui():
 
     def do_resolve():
         name = lookup_var.get().strip()
+        save_host(lookup_var.get())
 
         def task():
             try:
@@ -522,6 +870,7 @@ def run_gui():
 
     def do_reverse():
         ip = lookup_var.get().strip()
+        save_host(lookup_var.get())
         background(lambda: f"> reverse lookup {ip}\n  {reverse_lookup(ip) or 'no name found'}")
 
     for label, command in [("Ping", do_ping), ("Resolve name", do_resolve), ("Reverse lookup", do_reverse)]:
@@ -556,6 +905,255 @@ def run_gui():
     fix_box.pack(fill="x")
     web_result = {"target": None, "findings": []}
 
+    # Tab 5: FTP client
+    # Tab 5: FTP client
+    tab = ttk.Frame(tabs, padding=14)
+    tabs.add(tab, text="FTP client")
+    form = ttk.Frame(tab)
+    form.pack(fill="x")
+    ftp_host_var = field(form, 0, "Host", "127.0.0.1", 24)
+    ttk.Label(form, text="Port").grid(row=0, column=2, sticky="w", padx=(10, 4))
+    ftp_port_var = tk.StringVar(value="21")
+    ttk.Entry(form, textvariable=ftp_port_var, width=6).grid(row=0, column=3, sticky="w")
+    ttk.Label(form, text="User").grid(row=0, column=4, sticky="w", padx=(10, 4))
+    ftp_user_var = tk.StringVar(value="anonymous")
+    ttk.Entry(form, textvariable=ftp_user_var, width=14).grid(row=0, column=5, sticky="w")
+    ttk.Label(form, text="Password").grid(row=0, column=6, sticky="w", padx=(10, 4))
+    ftp_pass_var = tk.StringVar(value="")
+    ttk.Entry(form, textvariable=ftp_pass_var, show="*", width=14).grid(row=0, column=7, sticky="w")
+
+    ftp_tls_var = tk.BooleanVar(value=False)
+    ttk.Checkbutton(form, text="FTPS (TLS)", variable=ftp_tls_var).grid(row=0, column=8, sticky="w", padx=(10, 0))
+
+    buttons = ttk.Frame(tab)
+    buttons.pack(fill="x", pady=(8, 6))
+    ftp_conn_btn = ttk.Button(buttons, text="Connect", style="Go.TButton")
+    ftp_conn_btn.pack(side="left")
+    ftp_disc_btn = ttk.Button(buttons, text="Disconnect", state="disabled")
+    ftp_disc_btn.pack(side="left", padx=(8, 0))
+    ftp_up_btn = ttk.Button(buttons, text="Up (..)", state="disabled")
+    ftp_up_btn.pack(side="left", padx=(8, 0))
+    ftp_dl_btn = ttk.Button(buttons, text="Download", state="disabled")
+    ftp_dl_btn.pack(side="left", padx=(8, 0))
+    ftp_ul_btn = ttk.Button(buttons, text="Upload", state="disabled")
+    ftp_ul_btn.pack(side="left", padx=(8, 0))
+
+    def ftp_audit_anon():
+        host = ftp_host_var.get().strip()
+        try:
+            port = int(ftp_port_var.get().strip())
+        except ValueError:
+            messagebox.showwarning("Check the input", "Port must be a number.")
+            return
+        if not host:
+            return
+        save_host(host)
+        ftp_anon_btn.config(state="disabled")
+        ftp_status.set(f"Auditing Anonymous FTP on {host}:{port}...")
+
+        def task():
+            try:
+                ftp = ftplib.FTP()
+                ftp.connect(host, port, timeout=8.0)
+                welcome = ftp.getwelcome().splitlines()[0]
+                ftp.login("anonymous", "audit@example.com")
+                probe_dir = f"_audit_{uuid.uuid4().hex[:6]}"
+                writable = False
+                try:
+                    ftp.mkd(probe_dir)
+                    ftp.rmd(probe_dir)
+                    writable = True
+                except ftplib.all_errors:
+                    pass
+                ftp.quit()
+                if writable:
+                    msg = f"CRITICAL: Anonymous login + WRITE allowed! ({welcome})"
+                else:
+                    msg = f"WARN: Anonymous READ login allowed (Write blocked). ({welcome})"
+                events.put(("ftp_anon_done", msg))
+            except (*ftplib.all_errors, OSError) as err:
+                events.put(("ftp_anon_done", f"PASS: Anonymous login denied ({err})"))
+
+        threading.Thread(target=task, daemon=True).start()
+
+    ftp_anon_btn = ttk.Button(buttons, text="Audit Anon", command=ftp_audit_anon)
+    ftp_anon_btn.pack(side="left", padx=(8, 0))
+
+
+
+
+
+
+    ftp_status = tk.StringVar(value="Disconnected.")
+    ttk.Label(buttons, textvariable=ftp_status, style="Dim.TLabel").pack(side="left", padx=12)
+
+    ftp_cwd_var = tk.StringVar(value="Path: /")
+    ttk.Label(tab, textvariable=ftp_cwd_var, style="Dim.TLabel").pack(anchor="w", pady=(0, 4))
+    frame, ftp_table = table(tab, ["Type", "Name", "Size"], [90, 520, 140])
+    frame.pack(fill="both", expand=True)
+
+    ftp_state = {"conn": None, "entries": []}
+
+    def ftp_set_connected(connected):
+            ftp_conn_btn.config(state="disabled" if connected else "normal")
+            for b in (ftp_disc_btn, ftp_up_btn, ftp_dl_btn, ftp_ul_btn):
+                b.config(state="normal" if connected else "disabled")
+    
+    def ftp_refresh():
+        conn = ftp_state["conn"]
+        if not conn:
+            return
+        ftp_status.set("Listing directory...")
+
+        def task():
+            try:
+                cwd = conn.pwd()
+                lines = []
+                conn.retrlines("LIST", lines.append)
+                entries = parse_ftp_list(lines)
+                events.put(("ftp_list", (cwd, entries)))
+            except ftplib.all_errors as err:
+                events.put(("ftp_error", f"FTP error: {err}"))
+
+        threading.Thread(target=task, daemon=True).start()
+
+    def ftp_connect():
+        host = ftp_host_var.get().strip()
+        save_host(host)
+        try:
+            port = int(ftp_port_var.get().strip())
+        except ValueError:
+            messagebox.showwarning("Check the input", "Port must be a number.")
+            return
+        user = ftp_user_var.get().strip() or "anonymous"
+        passwd = ftp_pass_var.get()
+        use_tls = ftp_tls_var.get()
+        ftp_conn_btn.config(state="disabled")
+        ftp_status.set(f"Connecting to {host}:{port}{' (FTPS)' if use_tls else ''}...")
+
+        def task():
+            try:
+                if use_tls:
+                    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+                    ctx.check_hostname = False
+                    ctx.verify_mode = ssl.CERT_NONE
+                    conn = ftplib.FTP_TLS(context=ctx)
+                    conn.connect(host, port, timeout=8.0)
+                    welcome = conn.getwelcome().splitlines()[0]
+                    conn.login(user, passwd)
+                    conn.prot_p()  # Encrypt data channel (file transfers & directory listings)
+                else:
+                    conn = ftplib.FTP()
+                    conn.connect(host, port, timeout=8.0)
+                    welcome = conn.getwelcome().splitlines()[0]
+                    conn.login(user, passwd)
+                ftp_state["conn"] = conn
+                events.put(("ftp_connected", welcome))
+            except (*ftplib.all_errors, OSError) as err:
+                events.put(("ftp_error", f"Connection failed: {err}"))
+
+        threading.Thread(target=task, daemon=True).start()
+
+    def ftp_disconnect():
+        conn = ftp_state["conn"]
+        ftp_state["conn"] = None
+        if conn:
+            try:
+                conn.quit()
+            except (ftplib.all_errors, OSError):
+                pass
+        ftp_table.delete(*ftp_table.get_children())
+        ftp_cwd_var.set("Path: /")
+        ftp_status.set("Disconnected.")
+        ftp_set_connected(False)
+
+    def ftp_cd_up():
+        conn = ftp_state["conn"]
+        if not conn:
+            return
+
+        def task():
+            try:
+                conn.cwd("..")
+                events.put(("ftp_refresh_req", None))
+            except ftplib.all_errors as err:
+                events.put(("ftp_error", f"Cannot move up: {err}"))
+
+        threading.Thread(target=task, daemon=True).start()
+
+    def ftp_on_double_click(_=None):
+        selected = ftp_table.selection()
+        conn = ftp_state["conn"]
+        if not selected or not conn:
+            return
+        entry = ftp_state["entries"][int(selected[0])]
+        if entry.kind != "dir":
+            return
+
+        def task():
+            try:
+                conn.cwd(entry.name)
+                events.put(("ftp_refresh_req", None))
+            except ftplib.all_errors as err:
+                events.put(("ftp_error", f"Cannot open folder: {err}"))
+
+        threading.Thread(target=task, daemon=True).start()
+
+    def ftp_download():
+        selected = ftp_table.selection()
+        conn = ftp_state["conn"]
+        if not selected or not conn:
+            messagebox.showinfo("Download", "Select a file first.")
+            return
+        entry = ftp_state["entries"][int(selected[0])]
+        if entry.kind == "dir":
+            messagebox.showinfo("Download", "Select a file, not a directory.")
+            return
+        save_path = filedialog.asksaveasfilename(
+            initialfile=entry.name,
+            filetypes=[("All files", "*.*")]
+)
+        if not save_path:
+            return
+        ftp_status.set(f"Downloading {entry.name}...")
+
+        def task():
+            try:
+                with open(save_path, "wb") as f:
+                    conn.retrbinary(f"RETR {entry.name}", f.write)
+                events.put(("ftp_msg", f"Downloaded: {entry.name}"))
+            except (ftplib.all_errors, OSError) as err:
+                events.put(("ftp_error", f"Download failed: {err}"))
+
+        threading.Thread(target=task, daemon=True).start()
+
+    def ftp_upload():
+        conn = ftp_state["conn"]
+        if not conn:
+            return
+        local_path = filedialog.askopenfilename()
+        if not local_path:
+            return
+        remote_name = os.path.basename(local_path)
+        ftp_status.set(f"Uploading {remote_name}...")
+
+        def task():
+            try:
+                with open(local_path, "rb") as f:
+                    conn.storbinary(f"STOR {remote_name}", f)
+                events.put(("ftp_refresh_req", None))
+            except (ftplib.all_errors, OSError) as err:
+                events.put(("ftp_error", f"Upload failed: {err}"))
+
+        threading.Thread(target=task, daemon=True).start()
+
+    ftp_conn_btn.config(command=ftp_connect)
+    ftp_disc_btn.config(command=ftp_disconnect)
+    ftp_up_btn.config(command=ftp_cd_up)
+    ftp_dl_btn.config(command=ftp_download)
+    ftp_ul_btn.config(command=ftp_upload)
+    ftp_table.bind("<Double-1>", ftp_on_double_click)
+
     def show_fix(_=None):
         selected = web_table.selection()
         fix_box.delete("1.0", "end")
@@ -566,8 +1164,10 @@ def run_gui():
     web_table.bind("<<TreeviewSelect>>", show_fix)
 
     def start_web_check():
+        address=web_var.get()
         try:
             wc.parse_target(web_var.get())
+            save_host(address)
         except ValueError as error:
             messagebox.showwarning("Check the input", str(error))
             return
@@ -575,7 +1175,7 @@ def run_gui():
         fix_box.delete("1.0", "end")
         web_score.set("")
         web_button.config(state="disabled")
-        address = web_var.get()
+        #address = web_var.get()
 
         def work():
             try:
@@ -603,21 +1203,431 @@ def run_gui():
                        f"{counts[wc.PASS]} OK.")
         web_button.config(state="normal")
 
+    #telnet 
+    # Tab 6: Telnet / Raw TCP client
+    # Tab 6: Telnet / Raw TCP client
+    tab = ttk.Frame(tabs, padding=14)
+    tabs.add(tab, text="Telnet / TCP")
+    form = ttk.Frame(tab)
+    form.pack(fill="x")
+    tn_host_var = field(form, 0, "Host", "127.0.0.1", 28)
+    ttk.Label(form, text="Port").grid(row=0, column=2, sticky="w", padx=(10, 4))
+    tn_port_var = tk.StringVar(value="23")
+    tn_port_entry = ttk.Entry(form, textvariable=tn_port_var, width=8)
+    tn_port_entry.grid(row=0, column=3, sticky="w")
+
+    tn_ssl_var = tk.BooleanVar(value=False)
+    ttk.Checkbutton(form, text="SSL / TLS", variable=tn_ssl_var).grid(row=0, column=4, sticky="w", padx=(10, 0))
+
+    def tn_auto_ssl(*_args):
+        try:
+            p = int(tn_port_var.get().strip())
+            if p in (443, 465, 563, 636, 853, 989, 990, 992, 993, 995, 8443):
+                tn_ssl_var.set(True)
+        except ValueError:
+            pass
+
+    tn_port_var.trace_add("write", tn_auto_ssl)
+
+    tn_conn_btn = ttk.Button(form, text="Connect", style="Go.TButton")
+    tn_conn_btn.grid(row=0, column=5, padx=(12, 0))
+    tn_disc_btn = ttk.Button(form, text="Disconnect", state="disabled")
+    tn_disc_btn.grid(row=0, column=6, padx=(8, 0))
+    tn_clear_btn = ttk.Button(form, text="Clear")
+    tn_clear_btn.grid(row=0, column=7, padx=(8, 0))
+    tn_status = tk.StringVar(value="Disconnected.")
+    ttk.Label(form, textvariable=tn_status, style="Dim.TLabel").grid(row=0, column=8, padx=12, sticky="w")
+
+    tn_output = tk.Text(
+        tab, bg="#0d1117", fg="#c9d1d9", insertbackground="#c9d1d9",
+        font=("Consolas", 10), relief="flat", wrap="word", state="disabled"
+    )
+    tn_output.pack(fill="both", expand=True, pady=(10, 8))
+
+    cmd_bar = ttk.Frame(tab)
+    cmd_bar.pack(fill="x")
+    tn_cmd_var = tk.StringVar()
+    tn_cmd_entry = ttk.Entry(cmd_bar, textvariable=tn_cmd_var)
+    tn_cmd_entry.pack(side="left", fill="x", expand=True)
+    tn_send_btn = ttk.Button(cmd_bar, text="Send", state="disabled")
+    tn_send_btn.pack(side="left", padx=(8, 0))
+
+    tn_state = {"sock": None}
+
+    def tn_append(text):
+        tn_output.config(state="normal")
+        tn_output.insert("end", text)
+        tn_output.see("end")
+        tn_output.config(state="disabled")
+
+    def tn_set_connected(connected):
+        tn_conn_btn.config(state="disabled" if connected else "normal")
+        tn_disc_btn.config(state="normal" if connected else "disabled")
+        tn_send_btn.config(state="normal" if connected else "disabled")
+
+    def tn_disconnect(reason="Disconnected."):
+        sock = tn_state["sock"]
+        tn_state["sock"] = None
+        if sock:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                sock.close()
+            except OSError:
+                pass
+        tn_status.set(reason)
+        tn_set_connected(False)
+
+    def tn_connect():
+        host = tn_host_var.get().strip()
+        save_host(host)
+        try:
+            port = int(tn_port_var.get().strip())
+        except ValueError:
+            messagebox.showwarning("Check the input", "Port must be a number.")
+            return
+        use_ssl = tn_ssl_var.get()
+        tn_conn_btn.config(state="disabled")
+        tn_disc_btn.config(state="normal")
+        tn_status.set(f"Connecting to {host}:{port}{' (TLS)' if use_ssl else ''}...")
+
+        def reader():
+            sock = None
+            try:
+                raw_sock = socket.create_connection((host, port), timeout=3.5)
+                if use_ssl:
+                    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+                    ctx.check_hostname = False
+                    ctx.verify_mode = ssl.CERT_NONE
+                    try:
+                        ctx.minimum_version = ssl.TLSVersion.MINIMUM_SUPPORTED
+                    except ValueError:
+                        pass
+                    sock = ctx.wrap_socket(raw_sock, server_hostname=host)
+                    tls_ver = sock.version() or "TLS"
+                    conn_msg = f"Connected to {host}:{port} ({tls_ver})"
+                else:
+                    sock = raw_sock
+                    conn_msg = f"Connected to {host}:{port}"
+
+                sock.settimeout(None)
+                tn_state["sock"] = sock
+                events.put(("tn_connected", conn_msg))
+
+                while True:
+                    chunk = sock.recv(1024)
+                    if not chunk:
+                        if tn_state["sock"] is sock:
+                            events.put(("tn_closed", "Connection closed by remote host."))
+                        break
+                    clean_bytes = negotiate_telnet(sock, chunk) if (port == 23 and not use_ssl) else chunk
+                    text = decode_banner(clean_bytes)
+                    if text:
+                        events.put(("tn_data", text))
+            except OSError as err:
+                if sock is None or tn_state["sock"] is sock:
+                    events.put(("tn_closed", f"Connection failed: {err}"))
+
+        threading.Thread(target=reader, daemon=True).start()
+
+    def tn_send(_=None):
+        sock = tn_state["sock"]
+        if not sock:
+            return
+        cmd = tn_cmd_var.get()
+        tn_cmd_var.set("")
+        tn_append(f"> {cmd}\n")
+        try:
+            sock.sendall((cmd + "\r\n").encode("utf-8"))
+        except OSError as err:
+            tn_disconnect(f"Send failed: {err}")
+
+    tn_conn_btn.config(command=tn_connect)
+    tn_disc_btn.config(command=lambda: tn_disconnect("Disconnected by user."))
+    tn_clear_btn.config(command=lambda: (tn_output.config(state="normal"), tn_output.delete("1.0", "end"), tn_output.config(state="disabled")))
+    tn_send_btn.config(command=tn_send)
+    tn_cmd_entry.bind("<Return>", tn_send)
+
+    # Tab 7: MSSQL Client
+    tab = ttk.Frame(tabs, padding=14)
+    tabs.add(tab, text="MSSQL Client")
+    form = ttk.Frame(tab)
+    form.pack(fill="x")
+    sql_host_var = field(form, 0, "Host", "mireillemusic.com", 22)
+    ttk.Label(form, text="Port").grid(row=0, column=2, sticky="w", padx=(10, 4))
+    sql_port_var = tk.StringVar(value="1433")
+    ttk.Entry(form, textvariable=sql_port_var, width=6).grid(row=0, column=3, sticky="w")
+    ttk.Label(form, text="User").grid(row=0, column=4, sticky="w", padx=(10, 4))
+    sql_user_var = tk.StringVar(value="sa")
+    ttk.Entry(form, textvariable=sql_user_var, width=14).grid(row=0, column=5, sticky="w")
+    ttk.Label(form, text="Password").grid(row=0, column=6, sticky="w", padx=(10, 4))
+    sql_pass_var = tk.StringVar(value="")
+    ttk.Entry(form, textvariable=sql_pass_var, show="*", width=14).grid(row=0, column=7, sticky="w")
+
+    q_frame = ttk.Frame(tab)
+    q_frame.pack(fill="x", pady=(10, 8))
+    ttk.Label(q_frame, text="SQL Query").pack(side="left", padx=(0, 8))
+    sql_query_var = tk.StringVar(value="SELECT name, database_id, create_date FROM sys.databases;")
+    ttk.Entry(q_frame, textvariable=sql_query_var, width=68).pack(side="left", fill="x", expand=True, padx=(0, 8))
+
+    sql_status = tk.StringVar(value="Ready.")
+
+    def run_sql_query():
+        if pymssql is None:
+            messagebox.showerror("Missing library", "Please run: pip install pymssql")
+            return
+        host = sql_host_var.get().strip()
+        save_host(host)
+        port = sql_port_var.get().strip() or "1433"
+        user = sql_user_var.get().strip()
+        passwd = sql_pass_var.get()
+        query = sql_query_var.get().strip()
+        if not host or not user or not query:
+            messagebox.showwarning("Check the input", "Host, User and SQL Query are required.")
+            return
+        sql_run_btn.config(state="disabled")
+        sql_status.set(f"Connecting to {host}:{port}...")
+        sql_out.delete("1.0", "end")
+
+        def task():
+            try:
+                conn = pymssql.connect(
+                    server=f"{host}:{port}",
+                    user=user,
+                    password=passwd,
+                    login_timeout=6,
+                    timeout=10,
+                )
+                cursor = conn.cursor()
+                cursor.execute(query)
+                if cursor.description:
+                    cols = [desc[0] for desc in cursor.description]
+                    rows = cursor.fetchall()
+                    header = " | ".join(cols)
+                    sep = "-" * max(len(header), 40)
+                    lines = [header, sep] + [" | ".join(str(v) for v in row) for row in rows]
+                    result_text = "\n".join(lines) if rows else f"{header}\n{sep}\n(0 rows)"
+                    msg = f"Success ({len(rows)} rows)."
+                else:
+                    conn.commit()
+                    result_text = f"Query executed successfully. Rows affected: {cursor.rowcount}"
+                    msg = "Executed."
+                conn.close()
+                events.put(("sql_done", (result_text, msg)))
+            except Exception as err:
+                events.put(("sql_err", str(err)))
+
+        threading.Thread(target=task, daemon=True).start()
+
+    sql_run_btn = ttk.Button(q_frame, text="Run Query", style="Accent.TButton", command=run_sql_query)
+    sql_run_btn.pack(side="left")
+
+    def run_sql_audit():
+        if pymssql is None:
+            messagebox.showerror("Missing library", "Please run: pip install pymssql")
+            return
+        host = sql_host_var.get().strip()
+        port = sql_port_var.get().strip() or "1433"
+        user = sql_user_var.get().strip()
+        passwd = sql_pass_var.get()
+        if not host or not user:
+            messagebox.showwarning("Check the input", "Host and User are required.")
+            return
+        save_host(host)
+        sql_run_btn.config(state="disabled")
+        sql_audit_btn.config(state="disabled")
+        sql_status.set(f"Running security audit on {host}:{port}...")
+        sql_out.delete("1.0", "end")
+
+        audit_sql = """
+        SELECT
+            @@VERSION AS SqlVersion,
+            SYSTEM_USER AS CurrentLogin,
+            IS_SRVROLEMEMBER('sysadmin') AS IsSysAdmin,
+            (SELECT CAST(value_in_use AS INT) FROM sys.configurations WHERE name = 'xp_cmdshell') AS XpCmdShell,
+            (SELECT CAST(value_in_use AS INT) FROM sys.configurations WHERE name = 'Ad Hoc Distributed Queries') AS AdHocQueries,
+            (SELECT is_disabled FROM sys.sql_logins WHERE name = 'sa') AS SaDisabled;
+        """
+
+        def task():
+            try:
+                conn = pymssql.connect(
+                    server=f"{host}:{port}",
+                    user=user,
+                    password=passwd,
+                    login_timeout=6,
+                    timeout=10,
+                )
+                cursor = conn.cursor()
+                cursor.execute(audit_sql)
+                row = cursor.fetchone()
+                conn.close()
+
+                ver, login_name, is_admin, xp_cmd, adhoc, sa_dis = row
+                report = [
+                    "=== MSSQL SECURITY AUDIT REPORT ===",
+                    f"Connected Login : {login_name}",
+                    f"[{'FAIL' if is_admin == 1 else 'PASS'}] sysadmin Role        : {'YES (High privilege account!)' if is_admin == 1 else 'No'}",
+                    f"[{'FAIL' if xp_cmd == 1 else 'PASS'}] xp_cmdshell          : {'ENABLED (Critical OS command risk!)' if xp_cmd == 1 else 'Disabled'}",
+                    f"[{'WARN' if adhoc == 1 else 'PASS'}] Ad Hoc Dist. Queries : {'Enabled' if adhoc == 1 else 'Disabled'}",
+                    f"[{'WARN' if sa_dis == 0 else 'PASS'}] 'sa' Account Status  : {'ACTIVE (Recommend disabling/renaming)' if sa_dis == 0 else 'Disabled'}",
+                    "",
+                    "--- Server Version ---",
+                    ver.strip()
+                ]
+                events.put(("sql_done", ("\n".join(report), "Security audit completed.")))
+            except Exception as err:
+                events.put(("sql_err", str(err)))
+
+        threading.Thread(target=task, daemon=True).start()
+
+    sql_audit_btn = ttk.Button(q_frame, text="Security Audit", command=run_sql_audit)
+    sql_audit_btn.pack(side="left", padx=(6, 0))
+
+    ttk.Label(tab, textvariable=sql_status).pack(anchor="w", pady=(0, 6))
+
+    sql_out = tk.Text(tab, height=18, bg="#0b1220", fg="#e2e8f0", insertbackground="#e2e8f0", font=("Consolas", 10))
+    sql_out.pack(fill="both", expand=True)
+
+
+    # Tab 8: SMB Shares
+    tab = ttk.Frame(tabs, padding=14)
+    tabs.add(tab, text="SMB Shares")
+    smb_form = ttk.Frame(tab)
+    smb_form.pack(fill="x")
+    smb_host_var = field(smb_form, 0, "Host", "192.168.10.1", 22)
+    ttk.Label(smb_form, text="Port").grid(row=0, column=2, sticky="w", padx=(10, 4))
+    smb_port_var = tk.StringVar(value="445")
+    ttk.Entry(smb_form, textvariable=smb_port_var, width=6).grid(row=0, column=3, sticky="w")
+    ttk.Label(smb_form, text="User (empty=Guest)").grid(row=0, column=4, sticky="w", padx=(10, 4))
+    smb_user_var = tk.StringVar(value="")
+    ttk.Entry(smb_form, textvariable=smb_user_var, width=16).grid(row=0, column=5, sticky="w")
+    ttk.Label(smb_form, text="Password").grid(row=0, column=6, sticky="w", padx=(10, 4))
+    smb_pass_var = tk.StringVar(value="")
+    ttk.Entry(smb_form, textvariable=smb_pass_var, show="*", width=16).grid(row=0, column=7, sticky="w")
+
+    smb_btn_row = ttk.Frame(tab)
+    smb_btn_row.pack(fill="x", pady=(10, 8))
+    smb_status = tk.StringVar(value="Ready. Leave User/Password empty to test Anonymous / Null Session.")
+
+    def list_smb_shares():
+        if smbclient is None:
+            messagebox.showerror("Missing library", "Please run: pip install smbprotocol")
+            return
+        host = smb_host_var.get().strip()
+        save_host(host)
+        port = int(smb_port_var.get().strip() or "445")
+        user = smb_user_var.get().strip()
+        passwd = smb_pass_var.get()
+        if not host:
+            messagebox.showwarning("Check the input", "Host is required.")
+            return
+        smb_list_btn.config(state="disabled")
+        smb_status.set(f"Enumerating SMB shares on {host}:{port}...")
+        smb_table.delete(*smb_table.get_children())
+
+        def task():
+            try:
+                conn = Connection(uuid.uuid4(), host, port)
+                conn.connect(timeout=15.0)
+                session = Session(conn, username=user, password=passwd)
+                session.connect()
+                # Query administrative SRVSVC pipe for share enumeration
+                from smbprotocol.open import Open, CreateDisposition, FilePipePrinterAccessMask, ShareAccess
+                from smbprotocol.tree import TreeConnect
+                tree = TreeConnect(session, rf"\\{host}\IPC$")
+                tree.connect()
+                pipe = Open(tree, "srvsvc")
+                pipe.create(
+                    impersonation_level=2,
+                    desired_access=FilePipePrinterAccessMask.FILE_READ_DATA | FilePipePrinterAccessMask.FILE_WRITE_DATA,
+                    file_attributes=0,
+                    share_access=ShareAccess.FILE_SHARE_READ | ShareAccess.FILE_SHARE_WRITE,
+                    create_disposition=CreateDisposition.FILE_OPEN,
+                    create_options=0,
+                )
+                # DCE/RPC Bind (SRVSVC UUID: 4b324fc8-1670-01d3-1278-5a47bf6ee188 v3.0)
+                rpc_bind = (
+                    b"\x05\x00\x0b\x03\x10\x00\x00\x00\x48\x00\x00\x00\x01\x00\x00\x00"
+                    b"\xb8\x10\xb8\x10\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x01\x00"
+                    b"\xc8\x4f\x32\x4b\x70\x16\xd3\x01\x12\x78\x5a\x47\xbf\x6e\xe1\x88"
+                    b"\x03\x00\x00\x00\x04\x5d\x88\x8a\xeb\x1c\xc9\x11\x9f\xe8\x08\x00"
+                    b"\x2b\x10\x48\x60\x02\x00\x00\x00"
+                )
+                pipe.write(rpc_bind, 0)
+                pipe.read(0, 1024)
+
+                # NetrShareEnum (Opnum 15, Level 1)
+                server_unc = f"\\\\{host}\x00".encode("utf-16le")
+                max_len = len(server_unc) // 2
+                pad = b"\x00" * ((4 - (len(server_unc) % 4)) % 4)
+                stub = (
+                    b"\x00\x00\x02\x00"
+                    + struct.pack("<III", max_len, 0, max_len)
+                    + server_unc + pad
+                    + struct.pack("<IIIIII", 1, 1, 0x00020004, 0, 0, 0xFFFFFFFF)
+                    + b"\x00\x00\x00\x00"
+                )
+                pkt_len = 24 + len(stub)
+                rpc_req = (
+                    b"\x05\x00\x00\x03\x10\x00\x00\x00"
+                    + struct.pack("<HH", pkt_len, 0)
+                    + b"\x02\x00\x00\x00"
+                    + struct.pack("<I", len(stub))
+                    + b"\x00\x00\x0f\x00"
+                    + stub
+                )
+                pipe.write(rpc_req, 0)
+                raw = pipe.read(0, 8192)
+                pipe.close()
+                tree.disconnect()
+                session.disconnect()
+                conn.disconnect()
+
+                # Extract readable UTF-16LE share names from RPC response
+                shares = []
+                text_blob = raw[48:].decode("utf-16le", errors="ignore")
+                for token in text_blob.split("\x00"):
+                    clean = "".join(ch for ch in token if ch.isprintable()).strip()
+                    if len(clean) >= 2 and not clean.startswith("\\"):
+                        if clean not in shares:
+                            shares.append(clean)
+                events.put(("smb_done", shares))
+            except Exception as err:
+                events.put(("smb_err", str(err)))
+
+        threading.Thread(target=task, daemon=True).start()
+
+    smb_list_btn = ttk.Button(smb_btn_row, text="List Shares", style="Accent.TButton", command=list_smb_shares)
+    smb_list_btn.pack(side="left")
+    ttk.Label(smb_btn_row, textvariable=smb_status).pack(side="left", padx=(12, 0))
+
+    smb_table = ttk.Treeview(tab, columns=("share", "note"), show="headings", height=16)
+    smb_table.heading("share", text="Share / Comment")
+    smb_table.heading("note", text="Security Assessment")
+    smb_table.column("share", width=340)
+    smb_table.column("note", width=460)
+    smb_table.pack(fill="both", expand=True)
+    
+
     # Events from the worker threads
+    
     def poll():
         try:
             while True:
                 kind, data = events.get_nowait()
                 if kind == "open":
                     scan_results.append(data)
-                    scan_table.insert("", "end", values=(data.host, data.port, data.service))
+                    scan_table.insert("", "end", values=(data.host, data.port, data.service, data.banner))
                 elif kind == "scan_progress":
                     scan_bar.config(maximum=data[1], value=data[0])
                 elif kind == "scan_done":
                     found, seconds = data
                     scan_table.delete(*scan_table.get_children())
                     for item in found:
-                        scan_table.insert("", "end", values=(item.host, item.port, item.service))
+                        scan_table.insert("", "end", values=(item.host, item.port, item.service, item.banner))
                     stopped = " (stopped)" if jobs["stop"].is_set() else ""
                     scan_status.set(f"{len(found)} open port(s) found in {seconds:.1f} s{stopped}.")
                 elif kind == "live":
@@ -648,6 +1658,63 @@ def run_gui():
                         b.config(state="normal")
                     stop_button.config(state="disabled")
                     jobs["busy"] = False
+                elif kind == "ftp_connected":
+                    ftp_set_connected(True)
+                    ftp_status.set(data)
+                    ftp_refresh()
+                elif kind == "ftp_refresh_req":
+                    ftp_refresh()
+                elif kind == "ftp_list":
+                    cwd, entries = data
+                    ftp_state["entries"] = entries
+                    ftp_cwd_var.set(f"Path: {cwd}")
+                    ftp_table.delete(*ftp_table.get_children())
+                    for i, e in enumerate(entries):
+                        ftp_table.insert("", "end", iid=str(i), values=(e.kind.upper(), e.name, e.size))
+                    ftp_status.set(f"Connected ({len(entries)} item(s)).")
+                elif kind == "ftp_msg":
+                    ftp_status.set(data)
+                elif kind == "ftp_error":
+                    ftp_status.set(data)
+                    if not ftp_state["conn"]:
+                        ftp_set_connected(False)
+                elif kind == "tn_connected":
+                    tn_set_connected(True)
+                    tn_status.set(data)
+                    tn_append(f"--- {data} ---\n")
+                elif kind == "tn_data":
+                    tn_append(data)
+                elif kind == "tn_closed":
+                    tn_disconnect(data)
+                    tn_append(f"\n--- {data} ---\n")
+
+                elif kind == "sql_done":
+                    text, msg = data
+                    sql_out.insert("1.0", text)
+                    sql_status.set(msg)
+                    sql_run_btn.config(state="normal")
+                    sql_audit_btn.config(state="normal")
+
+
+                elif kind == "sql_err":
+                    sql_out.insert("1.0", f"Error:\n{data}")
+                    sql_status.set("Query failed.")
+                    sql_run_btn.config(state="normal")
+                    sql_audit_btn.config(state="normal")
+
+                elif kind == "smb_done":
+                    for item in data:
+                        risk = "Admin hidden share" if item.endswith("$") else "Exposed network share"
+                        smb_table.insert("", "end", values=(item, risk))
+                    smb_status.set(f"Done ({len(data)} entry/entries retrieved).")
+                    smb_list_btn.config(state="normal")
+                elif kind == "smb_err":
+                    smb_status.set(f"Failed: {data}")
+                    smb_list_btn.config(state="normal")
+
+                elif kind == "ftp_anon_done":
+                    ftp_status.set(data)
+                    ftp_anon_btn.config(state="normal")
         except queue.Empty:
             pass
         root.after(50, poll)

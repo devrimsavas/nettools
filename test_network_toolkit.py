@@ -54,8 +54,8 @@ def test_service_names():
 def test_check_port_open_and_closed():
     server = nt.TestServer()
     try:
-        assert nt.check_port("127.0.0.1", server.port)
-        assert not nt.check_port("127.0.0.1", free_port())
+        assert nt.check_port("127.0.0.1", server.port) is not None
+        assert nt.check_port("127.0.0.1", free_port()) is None
     finally:
         server.close()
 

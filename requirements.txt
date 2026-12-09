@@ -1,0 +1,3 @@
+pymssql==2.4.7
+smbprotocol==1.17.0
+PySocks==1.7.1
